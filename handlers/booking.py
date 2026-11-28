@@ -17,9 +17,9 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 import db
 from cb import Pick, PickDate, PickTime, SvcPick
 from keyboards import CLIENT_MENU
-from utils import (appt, btn, card_short, client_by_tg, create_appt, d2k, day_hours, dts, e, ensure_client,
+from utils import (appt, btn, card_short, client_by_tg, create_appt, d2k, day_windows, dts, e, ensure_client,
                    fdate, find_overlap, free_slots, is_admin, k2d, money, notify_admins, now, parse_day,
-                   parse_time, remind_flags, safe_edit, sdt, send_client, today)
+                   parse_time, remind_flags, safe_edit, sdt, send_client, today, windows_text)
 from views import kb_client_appt, kb_confirm, render_appt
 
 router = Router()
@@ -99,7 +99,7 @@ async def show_dates(msg: Message, state: FSMContext, edit: bool = True) -> None
     for i in range(days):
         d = today() + timedelta(days=i)
         if admin:
-            label = fdate(d) + ("" if await day_hours(d) else " 💤")
+            label = fdate(d) + ("" if await day_windows(d) else " 🔒")
             kb.button(text=label, callback_data=PickDate(day=d2k(d)))
             found += 1
         elif await free_slots(d, data["duration"], data.get("appt_id"), lead):
@@ -111,10 +111,12 @@ async def show_dates(msg: Message, state: FSMContext, edit: bool = True) -> None
     kb.row(btn("✖️ Скасувати", "x"))
     text = f"✂️ <b>{e(data['sname'])}</b> · {data['duration']} хв\n\n"
     if found:
-        text += "📅 Оберіть дату:"
+        text += "📅 Оберіть дату:" + ("\n<i>🔒 — день закритий для клієнтів, але ти можеш записати вручну</i>"
+                                     if admin else "")
     else:
-        text += (f"😔 На найближчі {days} днів вільних вікон немає.\n"
-                 "Напишіть барберу напряму — контакти в меню «📍 Контакти».")
+        text += ("😔 Вільних вікон для запису поки немає.\n"
+                 "Барбер ще не відкрив нові години — загляньте трохи пізніше або напишіть напряму "
+                 "(«📍 Контакти»).")
     await state.set_state(Pick.date)
     await _show(msg, text, kb.as_markup(), edit)
 
@@ -157,7 +159,7 @@ async def show_times(msg: Message, state: FSMContext, edit: bool = True) -> None
     d = k2d(data["date"])
     lead = 0 if admin else await db.get_int("min_lead_min", 60)
     slots = await free_slots(d, data["duration"], data.get("appt_id"), lead)
-    hours = await day_hours(d)
+    windows = await day_windows(d)
     kb = InlineKeyboardBuilder()
     for s in slots:
         kb.button(text=s, callback_data=PickTime(t=s.replace(":", "")))
@@ -166,14 +168,15 @@ async def show_times(msg: Message, state: FSMContext, edit: bool = True) -> None
         kb.row(btn("✍️ Свій час", "pt_manual"))
     kb.row(btn("⬅️ Інша дата", "pd_back"), btn("✖️ Скасувати", "x"))
     text = f"✂️ <b>{e(data['sname'])}</b> · {fdate(d)}\n"
-    if hours:
-        text += f"🕘 Робочі години: {hours[0]:%H:%M}–{hours[1]:%H:%M}\n\n"
+    if admin:
+        text += (f"🕘 Відкрито: {windows_text(windows)}\n\n" if windows
+                 else "🔒 День закритий для клієнтів.\n\n")
     else:
-        text += "💤 Цей день — вихідний.\n\n"
+        text += "\n"
     if slots:
         text += "🕐 Оберіть час:"
     elif admin:
-        text += "Вільних слотів немає — можна вказати свій час."
+        text += "Вільних слотів у відкритих годинах немає — можна вказати свій час."
     else:
         text += "На цей день вільного часу вже немає. Оберіть іншу дату."
     await state.set_state(Pick.time)

@@ -84,6 +84,13 @@ async def morning_digest(bot: Bot) -> None:
     )
     if pending["n"]:
         text += f"\n\n⏳ Непідтверджених заявок: <b>{pending['n']}</b>"
+    open_days = await db.q1(
+        "SELECT COUNT(DISTINCT day) n FROM open_windows WHERE day > ? AND day <= ?",
+        today().isoformat(), (today() + timedelta(days=7)).isoformat(),
+    )
+    if open_days["n"] < 3:
+        text += (f"\n\n⚠️ На найближчі 7 днів відкрито для запису днів: <b>{open_days['n']}</b>. "
+                 "Клієнти не бачать вільного часу, поки ти не відкриєш години: ⚙️ → ⏰ Години для запису.")
     await notify_admins(bot, "☀️ <b>Доброго ранку!</b>\n\n" + text, kb)
 
 

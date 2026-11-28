@@ -169,13 +169,84 @@ def to_int(s: str | None) -> int | None:
 
 # ---------- графік ----------
 
-async def day_hours(d: date) -> tuple[time, time] | None:
-    row = await db.q1("SELECT t_start, t_end FROM day_overrides WHERE day = ?", d.isoformat())
-    if not row:
-        row = await db.q1("SELECT t_start, t_end FROM work_hours WHERE weekday = ?", d.weekday())
-    if not row or not row["t_start"]:
+async def day_windows(d: date) -> list[tuple[time, time | None]]:
+    """Відкриті барбером вікна на дату: (початок, кінець) — проміжок, (час, None) — конкретний слот.
+    Немає рядків = день закритий для запису (так за замовчуванням)."""
+    rows = await db.q("SELECT t_start, t_end FROM open_windows WHERE day = ? ORDER BY t_start", d.isoformat())
+    return [(parse_time(r["t_start"]), parse_time(r["t_end"]) if r["t_end"] else None) for r in rows]
+
+
+async def set_day_windows(d: date, windows: list[tuple[time, time | None]]) -> None:
+    await db.ex("DELETE FROM open_windows WHERE day = ?", d.isoformat())
+    for a, b in windows:
+        await db.ex("INSERT INTO open_windows(day, t_start, t_end) VALUES(?, ?, ?)",
+                    d.isoformat(), a.strftime("%H:%M"), b.strftime("%H:%M") if b else None)
+
+
+def windows_text(ws, short: bool = False) -> str:
+    if not ws:
+        return "закрито"
+    ranges = [f"{a:%H:%M}–{b:%H:%M}" for a, b in ws if b]
+    exact = [f"{a:%H:%M}" for a, b in ws if not b]
+    if short:
+        parts = [f"{a:%H}–{b:%H}" + (f":{b:%M}" if b.minute else "") for a, b in ws if b]
+        if exact:
+            parts.append(f"{len(exact)} сл.")
+        return ", ".join(parts)
+    parts = []
+    if ranges:
+        parts.append(", ".join(ranges))
+    if exact:
+        parts.append("час: " + ", ".join(exact))
+    return " · ".join(parts)
+
+
+def windows_input(ws) -> str:
+    """Те саме у форматі, який барбер вводить руками (для кнопки «як минулого разу»)."""
+    return " ".join(f"{a:%H:%M}-{b:%H:%M}" if b else f"{a:%H:%M}" for a, b in ws)
+
+
+_RANGE_RE = re.compile(r"(\d{1,2}(?:[:.]\d{2})?)\s*(?:-|–|—)\s*(\d{1,2}(?:[:.]\d{2})?)")
+
+
+def parse_windows(s: str):
+    """'10:00-19:00' | '10-13 15-19' | '10:00 10:45 11:30' | змішано.
+    Повертає список вікон, 'close' для «закрити/вихідний», або None, якщо не вдалося розібрати."""
+    s = (s or "").strip().lower()
+    if not s:
         return None
-    return parse_time(row["t_start"]), parse_time(row["t_end"])
+    if s.startswith(("закр", "вих", "-")):
+        return "close"
+    res = []
+    for m in _RANGE_RE.finditer(s):
+        a, b = parse_time(m[1]), parse_time(m[2])
+        if not a or not b or b <= a:
+            return None
+        res.append((a, b))
+    rest = _RANGE_RE.sub(" ", s)
+    for tok in re.split(r"[\s,;]+", rest):
+        if not tok:
+            continue
+        t = parse_time(tok)
+        if not t:
+            return None
+        res.append((t, None))
+    if not res:
+        return None
+    return sorted(set(res), key=lambda w: (w[0], w[1] or w[0]))
+
+
+async def outside_windows(d: date, ws) -> list:
+    """Активні записи дня, які не вкладаються у нові вікна (щоб попередити барбера)."""
+    res = []
+    for a in await day_appts(d):
+        if a["status"] not in ("pending", "confirmed"):
+            continue
+        s, en = sdt(a["start_at"]).time(), sdt(a["end_at"]).time()
+        inside = any((b and wa <= s and en <= b) or (not b and wa == s) for wa, b in ws) if ws else False
+        if not inside:
+            res.append(a)
+    return res
 
 
 async def busy_intervals(d: date, exclude_id: int | None = None) -> list[tuple[datetime, datetime]]:
@@ -189,35 +260,35 @@ async def busy_intervals(d: date, exclude_id: int | None = None) -> list[tuple[d
 
 
 async def free_slots(d: date, duration: int, exclude_id: int | None = None, lead_min: int = 0) -> list[str]:
-    hours = await day_hours(d)
-    if not hours:
+    windows = await day_windows(d)
+    if not windows:
         return []
-    step = max(5, await db.get_int("slot_step", 15))
+    step = timedelta(minutes=max(5, await db.get_int("slot_step", 15)))
     busy = await busy_intervals(d, exclude_id)
-    start = datetime.combine(d, hours[0])
-    end = datetime.combine(d, hours[1])
     earliest = now() + timedelta(minutes=lead_min)
     dur = timedelta(minutes=duration)
 
-    # Кандидати: звичайна сітка з кроком slot_step
-    cands = set()
-    t = start
-    while t + dur <= end:
-        cands.add(t)
-        t += timedelta(minutes=step)
-    # + «впритул»: одразу після кінця кожного запису/блоку і так, щоб закінчити рівно до початку наступного.
-    # Тому після стрижки 13:00–13:45 завжди є слот 13:45, навіть якщо крок 30 хв або тривалість не кратна кроку.
-    for bs, be in busy:
-        cands.add(be)
-        cands.add(bs - dur)
+    def free(t: datetime) -> bool:
+        return t >= earliest and all(not (t < be and t + dur > bs) for bs, be in busy)
 
-    res = []
-    for t in sorted(cands):
-        if t < start or t + dur > end or t < earliest:
+    res = set()
+    for a, b in windows:
+        start = datetime.combine(d, a)
+        if b is None:
+            # конкретний час, який відкрив барбер — показуємо як є, якщо не зайнятий
+            if free(start):
+                res.add(start)
             continue
-        if all(not (t < be and t + dur > bs) for bs, be in busy):
-            res.append(t.strftime("%H:%M"))
-    return res
+        end = datetime.combine(d, b)
+        cands = []
+        t = start
+        while t + dur <= end:
+            cands.append(t)
+            t += step
+        # «впритул»: одразу після кінця запису всередині проміжку (13:00–13:45 → 13:45)
+        cands += [be for _, be in busy if start <= be and be + dur <= end]
+        res.update(t for t in cands if free(t))
+    return [t.strftime("%H:%M") for t in sorted(res)]
 
 
 async def find_overlap(start: datetime, end: datetime, exclude_id: int | None = None):

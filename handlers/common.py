@@ -1,7 +1,7 @@
 """Старт, меню (reply-кнопки), скасування, fallback. Підключається ПЕРШИМ і ОСТАННІМ (fallback)."""
 import re
 
-from aiogram import Bot, F, Router
+from aiogram import F, Router
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message, ReplyKeyboardRemove
@@ -17,7 +17,7 @@ fallback = Router()
 
 
 @router.message(CommandStart())
-async def start(m: Message, command: CommandObject, state: FSMContext, bot: Bot):
+async def start(m: Message, command: CommandObject, state: FSMContext):
     await state.clear()
     if is_admin(m.from_user.id):
         await m.answer(
@@ -27,7 +27,9 @@ async def start(m: Message, command: CommandObject, state: FSMContext, bot: Bot)
             "➕ Запис — записати клієнта вручну\n"
             "👥 Клієнти — база, пошук, кому час на стрижку\n"
             "💰 Фінанси — виручка і допродаж\n"
-            "⚙️ Налаштування — години, послуги, нагадування\n\n"
+            "⚙️ Налаштування — години для запису, послуги, нагадування\n\n"
+            "❗️ Клієнти бачать лише ті години, які ти відкрив: ⚙️ → ⏰ Години для запису "
+            "(або кнопка «🕘 Відкрити години» в графіку дня).\n\n"
             "Подивитись бота очима клієнта: /client",
             reply_markup=K.ADMIN_MENU,
         )

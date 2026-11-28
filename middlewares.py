@@ -37,8 +37,7 @@ class PhoneRequired(BaseMiddleware):
         state: FSMContext | None = data.get("state")
         if not user or not state or is_admin(user.id):
             return await handler(event, data)
-        # у стані «введіть номер» пропускаємо лише повідомлення — їх обробить client.phone_input
-        if isinstance(event, Message) and await state.get_state() == Reg.phone.state:
+        if await state.get_state() == Reg.phone.state:
             return await handler(event, data)
         if isinstance(event, Message) and event.text and event.text.split()[0].split("@")[0] in _FREE_COMMANDS:
             return await handler(event, data)

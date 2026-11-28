@@ -78,6 +78,17 @@ CREATE TABLE IF NOT EXISTS day_overrides(
     t_end   TEXT
 );
 
+-- Години, які барбер відкрив для запису на конкретну дату.
+-- t_end заповнений — проміжок (10:00–19:00), t_end NULL — конкретний час (13:45).
+-- Немає рядків на дату — день закритий.
+CREATE TABLE IF NOT EXISTS open_windows(
+    id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    day     TEXT NOT NULL,
+    t_start TEXT NOT NULL,
+    t_end   TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_open_day ON open_windows(day);
+
 CREATE TABLE IF NOT EXISTS settings(
     key   TEXT PRIMARY KEY,
     value TEXT
@@ -111,12 +122,6 @@ DEFAULT_ITEMS = [
     ("Олія для бороди", 280),
 ]
 
-# 0 = понеділок ... 6 = неділя
-DEFAULT_HOURS = {0: ("10:00", "19:00"), 1: ("10:00", "19:00"), 2: ("10:00", "19:00"),
-                 3: ("10:00", "19:00"), 4: ("10:00", "19:00"), 5: ("10:00", "17:00"),
-                 6: (None, None)}
-
-
 async def init() -> None:
     global _db
     folder = os.path.dirname(os.path.abspath(DB_PATH))
@@ -146,7 +151,17 @@ async def _ensure_column(table: str, column: str, decl: str) -> None:
 async def _migrate() -> None:
     # приклад на майбутнє:
     # await _ensure_column("clients", "birthday", "TEXT")
-    pass
+
+    # v2: тижневий шаблон годин більше не використовується — за замовчуванням усе закрито.
+    # Переносимо лише майбутні дні, які барбер раніше явно відкрив винятком.
+    if not await q1("SELECT 1 FROM settings WHERE key = 'migr_open_windows'"):
+        from datetime import date
+        rows = await q("SELECT day, t_start, t_end FROM day_overrides WHERE t_start IS NOT NULL AND day >= ?",
+                       date.today().isoformat())
+        for r in rows:
+            await _db.execute("INSERT INTO open_windows(day, t_start, t_end) VALUES(?, ?, ?)",
+                              (r["day"], r["t_start"], r["t_end"]))
+        await _db.execute("INSERT INTO settings(key, value) VALUES('migr_open_windows', '1')")
 
 
 async def _seed() -> None:
@@ -160,9 +175,6 @@ async def _seed() -> None:
     if not await q1("SELECT 1 FROM upsell_items LIMIT 1"):
         for name, price in DEFAULT_ITEMS:
             await _db.execute("INSERT INTO upsell_items(name, price) VALUES(?, ?)", (name, price))
-    if not await q1("SELECT 1 FROM work_hours LIMIT 1"):
-        for wd, (s, e) in DEFAULT_HOURS.items():
-            await _db.execute("INSERT INTO work_hours(weekday, t_start, t_end) VALUES(?, ?, ?)", (wd, s, e))
 
 
 async def q(sql: str, *args) -> list[aiosqlite.Row]:

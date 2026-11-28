@@ -4,9 +4,9 @@ from datetime import date, timedelta
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 import db
-from cb import ApptCB, ClientCB, DayCB, MyCB, SaleCB, WeekCB
+from cb import ApptCB, ClientCB, DayCB, MyCB, SaleCB, WeekCB, WhCB
 from utils import (EMOJI, STATUS_TXT, WD_FULL, appt_line, btn, client, client_stats, d2k, day_appts,
-                   day_hours, e, fdate, money, rel_day, sales_of, sdt, today)
+                   day_windows, e, fdate, money, rel_day, sales_of, sdt, today, windows_text)
 
 
 def kb_confirm(aid: int):
@@ -43,12 +43,12 @@ async def appt_money(a) -> tuple[int, int]:
 # ---------- день / тиждень ----------
 
 async def render_day(d: date):
-    hours = await day_hours(d)
+    windows = await day_windows(d)
     appts = await day_appts(d)
     head = f"📅 <b>{WD_FULL[d.weekday()]}, {d:%d.%m}</b>"
     if d == today():
         head += " · сьогодні"
-    lines = [head, f"🕘 {hours[0]:%H:%M}–{hours[1]:%H:%M}" if hours else "💤 Вихідний", ""]
+    lines = [head, f"🕘 Відкрито для запису: {windows_text(windows)}" if windows else "🔒 Запис закрито", ""]
     kb = InlineKeyboardBuilder()
     fact = plan = clients = 0
     for a in appts:
@@ -81,6 +81,7 @@ async def render_day(d: date):
         btn("Сьогодні", DayCB(a="v", day=d2k(today()))),
         btn("▶️", DayCB(a="v", day=d2k(d + timedelta(days=1)))),
     )
+    kb.row(btn("🕘 Відкрити години" if not windows else "🕘 Змінити години", WhCB(a="d", v=d.isoformat())))
     kb.row(btn("➕ Запис", DayCB(a="add", day=d2k(d))), btn("🔒 Блок часу", DayCB(a="blk", day=d2k(d))))
     return "\n".join(lines), kb.as_markup()
 
@@ -90,11 +91,11 @@ async def render_week(start: date):
     kb = InlineKeyboardBuilder()
     for i in range(7):
         d = start + timedelta(days=i)
-        hours = await day_hours(d)
+        windows = await day_windows(d)
         appts = [a for a in await day_appts(d) if a["status"] != "block"]
         pending = sum(1 for a in appts if a["status"] == "pending")
         mark = "👉 " if d == today() else ""
-        hrs = f"{hours[0]:%H:%M}–{hours[1]:%H:%M}" if hours else "вихідний"
+        hrs = windows_text(windows) if windows else "🔒 закрито"
         line = f"{mark}<b>{fdate(d)}</b> · {hrs} · записів: {len(appts)}"
         if pending:
             line += f" (⏳ {pending})"

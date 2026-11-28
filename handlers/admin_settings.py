@@ -1,4 +1,5 @@
-"""Барбер: робочі години, винятки, послуги, товари допродажу, нагадування, розсилка, посилання."""
+"""Барбер: години для запису (за замовчуванням закрито), послуги, товари допродажу,
+нагадування, розсилка, посилання."""
 import asyncio
 import re
 from datetime import date, timedelta
@@ -12,8 +13,9 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 import db
 from cb import Bcast, Hours, ItCB, ItemEdit, SetCB, SetEdit, SvCB, SvcEdit, WhCB
 from config import ADMIN_IDS
-from utils import (WD, WD_FULL, IsAdmin, btn, day_appts, e, fdate, money, parse_day, parse_range, parse_time,
-                   safe_edit, sdt, to_int, today)
+from utils import (WD_FULL, IsAdmin, btn, day_windows, e, fdate, money, outside_windows, parse_day,
+                   parse_time, parse_windows, safe_edit, sdt, set_day_windows, to_int, today, windows_input,
+                   windows_text)
 
 router = Router()
 router.message.filter(IsAdmin())
@@ -24,19 +26,27 @@ SETTINGS_META = {
     "default_remind_days": ("Через скільки днів після візиту нагадувати про стрижку (стандарт)", "int", 3, 180),
     "booking_days": ("На скільки днів уперед клієнти бачать вільний час", "int", 1, 60),
     "min_lead_min": ("Мінімум хвилин до початку, щоб клієнт міг записатися", "int", 0, 1440),
-    "slot_step": ("Крок сітки часу в хвилинах (15 або 30)", "int", 5, 120),
+    "slot_step": ("Крок сітки часу всередині відкритого проміжку, хв (15 або 30)", "int", 5, 120),
     "morning_time": ("Час ранкового звіту про день", "time"),
     "haircut_time": ("Час розсилки нагадувань «пора на стрижку»", "time"),
     "evening_time": ("Час вечірньої перевірки незакритих візитів", "time"),
     "info_text": ("Текст «📍 Контакти» для клієнтів (адреса, телефон, Instagram)", "text"),
 }
 
+HOURS_HELP = (
+    "Формати:\n"
+    "• <code>10:00-19:00</code> — проміжок, клієнти бачать час із кроком сітки\n"
+    "• <code>10:00-13:00 15:00-19:00</code> — кілька проміжків (перерва між ними)\n"
+    "• <code>10:00 10:45 11:30 14:00</code> — лише ці конкретні години\n"
+    "• <code>закрити</code> — закрити день для запису"
+)
+
 
 # ---------- головне меню ----------
 
 def _home_kb():
     kb = InlineKeyboardBuilder()
-    kb.row(btn("⏰ Робочі години", WhCB(a="menu")), btn("✂️ Послуги", SvCB(a="menu")))
+    kb.row(btn("⏰ Години для запису", WhCB(a="menu")), btn("✂️ Послуги", SvCB(a="menu")))
     kb.row(btn("🛍 Товари допродажу", ItCB(a="menu")), btn("🔔 Нагадування", SetCB(a="menu", k="rem")))
     kb.row(btn("📲 Запис клієнтів", SetCB(a="menu", k="bk")), btn("📍 Контакти", SetCB(a="ed", k="info_text")))
     kb.row(btn("📣 Розсилка", "bc"), btn("🔗 Посилання", "lk"))
@@ -88,9 +98,10 @@ async def _bk_screen():
         "📲 <b>Запис клієнтів через бота</b>\n\n"
         f"Видно вільний час на <b>{await db.get('booking_days')}</b> дн. уперед\n"
         f"Записатися можна не пізніше ніж за <b>{await db.get('min_lead_min')}</b> хв до початку\n"
-        f"Крок сітки: <b>{await db.get('slot_step')}</b> хв\n"
+        f"Крок сітки у відкритих проміжках: <b>{await db.get('slot_step')}</b> хв\n"
         f"Імʼя в привітанні: <b>{e(await db.get('barber_name'))}</b>\n\n"
-        "<i>Кожна заявка клієнта приходить тобі на підтвердження.</i>"
+        "<i>Клієнти бачать лише ті години, які ти відкрив у «⏰ Години для запису». "
+        "Кожна заявка приходить тобі на підтвердження.</i>"
     )
     kb = InlineKeyboardBuilder()
     kb.row(btn("📅 Днів уперед", SetCB(a="ed", k="booking_days")),
@@ -166,126 +177,196 @@ async def edit_value(m: Message, state: FSMContext):
         await m.answer("✅ Збережено", reply_markup=_home_kb())
 
 
-# ---------- робочі години ----------
+# ---------- години для запису ----------
+# За замовчуванням кожен день закритий. Барбер сам відкриває конкретні дні й години.
 
-async def _hours_screen():
-    rows = {r["weekday"]: r for r in await db.q("SELECT * FROM work_hours")}
-    lines = ["⏰ <b>Робочі години</b>", ""]
+PAGE = 14
+
+
+async def hours_screen(offset: int = 0, prefix: str = ""):
+    start = today() + timedelta(days=offset)
+    lines = [prefix + "⏰ <b>Години для запису</b>",
+             "<i>За замовчуванням усі дні закриті — клієнти бачать лише те, що ти відкрив.\n"
+             "Тапни день, щоб відкрити або змінити години.</i>", ""]
     kb = InlineKeyboardBuilder()
-    for wd in range(7):
-        r = rows.get(wd)
-        hrs = f"{r['t_start']}–{r['t_end']}" if r and r["t_start"] else "вихідний"
-        lines.append(f"<b>{WD[wd]}</b> {hrs}")
-        kb.button(text=f"{WD[wd]} · {hrs}", callback_data=WhCB(a="d", v=str(wd)))
+    open_days = 0
+    for i in range(PAGE):
+        d = start + timedelta(days=i)
+        ws = await day_windows(d)
+        if ws:
+            open_days += 1
+            lines.append(f"🟢 <b>{fdate(d)}</b> — {windows_text(ws)}")
+        kb.button(text=f"{'🟢' if ws else '🔒'} {fdate(d)}" + (f" · {windows_text(ws, short=True)}" if ws else ""),
+                  callback_data=WhCB(a="d", v=d.isoformat()))
+    if not open_days:
+        lines.append("🔒 На ці дні запис закритий.")
     kb.adjust(2)
-    ovs = await db.q("SELECT * FROM day_overrides WHERE day >= ? ORDER BY day LIMIT 12", today().isoformat())
-    if ovs:
-        lines += ["", "<b>Винятки</b> (тапни, щоб видалити):"]
-        for o in ovs:
-            d = date.fromisoformat(o["day"])
-            txt = f"{o['t_start']}–{o['t_end']}" if o["t_start"] else "вихідний"
-            lines.append(f"{fdate(d)} — {txt}")
-            kb.row(btn(f"🗑 {fdate(d)} · {txt}", WhCB(a="del", v=o["day"])))
-    kb.row(btn("📆 Додати виняток (відпустка / інші години)", WhCB(a="ov")))
+    nav = []
+    if offset > 0:
+        nav.append(btn("◀️ Раніше", WhCB(a="menu", v=str(max(0, offset - PAGE)))))
+    if offset + PAGE < 60:
+        nav.append(btn("Далі ▶️", WhCB(a="menu", v=str(offset + PAGE))))
+    if nav:
+        kb.row(*nav)
+    kb.row(btn("✍️ Кілька днів одразу", WhCB(a="ov")))
+    kb.row(btn("📋 Скопіювати цей тиждень на наступний", WhCB(a="cp")))
     kb.row(_back())
     return "\n".join(lines), kb.as_markup()
 
 
 @router.callback_query(WhCB.filter(F.a == "menu"))
-async def hours_menu(cb: CallbackQuery, state: FSMContext):
+async def hours_menu(cb: CallbackQuery, callback_data: WhCB, state: FSMContext):
     await state.clear()
-    text, kb = await _hours_screen()
+    text, kb = await hours_screen(int(callback_data.v or 0))
     await safe_edit(cb.message, text, kb)
     await cb.answer()
 
 
 @router.callback_query(WhCB.filter(F.a == "d"))
 async def hours_day(cb: CallbackQuery, callback_data: WhCB, state: FSMContext):
+    d = date.fromisoformat(callback_data.v)
+    if d < today():
+        await cb.answer("Цей день уже минув", show_alert=True)
+        return
     await state.clear()
     await state.set_state(Hours.wd)
-    await state.update_data(wd=int(callback_data.v))
-    await cb.message.answer(f"<b>{WD_FULL[int(callback_data.v)]}</b>: введи години <code>10:00-19:00</code> "
-                            "або напиши <code>вихідний</code>")
-    await cb.answer()
-
-
-@router.message(Hours.wd, F.text)
-async def hours_day_input(m: Message, state: FSMContext):
-    wd = (await state.get_data())["wd"]
-    if m.text.strip().lower().startswith("вих"):
-        await db.ex("UPDATE work_hours SET t_start = NULL, t_end = NULL WHERE weekday = ?", wd)
-    else:
-        r = parse_range(m.text)
-        if not r:
-            await m.answer("Формат: <code>10:00-19:00</code> або <code>вихідний</code>")
-            return
-        await db.ex("UPDATE work_hours SET t_start = ?, t_end = ? WHERE weekday = ?",
-                    r[0].strftime("%H:%M"), r[1].strftime("%H:%M"), wd)
-    await state.clear()
-    text, kb = await _hours_screen()
-    await m.answer("✅ Збережено\n\n" + text, reply_markup=kb)
-
-
-@router.callback_query(WhCB.filter(F.a == "ov"))
-async def override_prompt(cb: CallbackQuery, state: FSMContext):
-    await state.clear()
-    await state.set_state(Hours.override)
+    await state.update_data(day=d.isoformat())
+    ws = await day_windows(d)
+    last = await db.get("last_hours")
+    kb = InlineKeyboardBuilder()
+    if last and last != windows_input(ws):
+        kb.row(btn(f"↩️ Як минулого разу: {last[:40]}", WhCB(a="last", v=d.isoformat())))
+    if ws:
+        kb.row(btn("🔒 Закрити день", WhCB(a="close", v=d.isoformat())))
+    kb.row(btn("⬅️ До списку днів", WhCB(a="menu")))
+    now_txt = windows_text(ws) if ws else "🔒 закрито"
     await cb.message.answer(
-        "📆 Виняток на конкретну дату або період:\n\n"
-        "<code>31.10 вихідний</code>\n<code>31.10 12:00-16:00</code>\n<code>01.11-07.11 вихідний</code> — відпустка"
+        f"🕘 <b>{WD_FULL[d.weekday()]}, {d:%d.%m}</b>\nЗараз: {now_txt}\n\n"
+        f"Надішли години, які відкрити для запису.\n{HOURS_HELP}",
+        reply_markup=kb.as_markup(),
     )
     await cb.answer()
 
 
-@router.message(Hours.override, F.text)
-async def override_input(m: Message, state: FSMContext):
-    mt = re.fullmatch(r"\s*(\d{1,2}[./]\d{1,2}(?:[./]\d{2,4})?)(?:\s*-\s*(\d{1,2}[./]\d{1,2}(?:[./]\d{2,4})?))?\s+(.+)",
-                      m.text)
-    if not mt:
-        await m.answer("Формат: <code>31.10 вихідний</code> або <code>31.10 12:00-16:00</code>")
+async def _apply(d: date, ws) -> str:
+    """Зберігає вікна дня і повертає рядок-результат (з попередженням про записи поза вікнами)."""
+    await set_day_windows(d, ws)
+    res = f"{'🟢' if ws else '🔒'} {fdate(d)} — {windows_text(ws) if ws else 'закрито'}"
+    bad = await outside_windows(d, ws)
+    if bad:
+        res += "\n   ⚠️ поза годинами є записи: " + ", ".join(
+            f"{sdt(a['start_at']):%H:%M} {e(a['cname'])}" for a in bad) + " — вони лишаються, перевір їх"
+    return res
+
+
+@router.message(Hours.wd, F.text)
+async def hours_day_input(m: Message, state: FSMContext):
+    ws = parse_windows(m.text)
+    if ws is None:
+        await m.answer("Не зрозумів 🤔\n\n" + HOURS_HELP)
         return
-    d1 = parse_day(mt[1])
-    d2 = parse_day(mt[2]) if mt[2] else d1
-    if not d1 or not d2 or d2 < d1 or (d2 - d1).days > 60:
-        await m.answer("Не зрозумів дати.")
-        return
-    rest = mt[3].strip().lower()
-    if rest.startswith("вих"):
-        rng = None
+    d = date.fromisoformat((await state.get_data())["day"])
+    if ws == "close":
+        ws = []
     else:
-        rng = parse_range(rest)
-        if not rng:
-            await m.answer("Години у форматі 12:00-16:00 або слово «вихідний».")
-            return
-    warnings = []
-    d = d1
-    while d <= d2:
-        await db.ex(
-            "INSERT INTO day_overrides(day, t_start, t_end) VALUES(?, ?, ?) "
-            "ON CONFLICT(day) DO UPDATE SET t_start = excluded.t_start, t_end = excluded.t_end",
-            d.isoformat(), rng[0].strftime("%H:%M") if rng else None, rng[1].strftime("%H:%M") if rng else None,
-        )
-        for a in await day_appts(d):
-            if a["status"] not in ("pending", "confirmed"):
-                continue
-            s, en = sdt(a["start_at"]), sdt(a["end_at"])
-            if not rng or s.time() < rng[0] or en.time() > rng[1]:
-                warnings.append(f"• {fdate(d)} {s:%H:%M} — {e(a['cname'])}")
-        d += timedelta(days=1)
+        await db.put("last_hours", windows_input(ws))
+    res = await _apply(d, ws)
     await state.clear()
-    text, kb = await _hours_screen()
-    if warnings:
-        text = ("⚠️ <b>Ці записи випадають за нові години — перенеси або скасуй їх:</b>\n"
-                + "\n".join(warnings) + "\n\n" + text)
-    await m.answer("✅ Збережено\n\n" + text, reply_markup=kb)
+    text, kb = await hours_screen(0, prefix=f"✅ Збережено\n{res}\n\n")
+    await m.answer(text, reply_markup=kb)
 
 
-@router.callback_query(WhCB.filter(F.a == "del"))
-async def override_delete(cb: CallbackQuery, callback_data: WhCB):
-    await db.ex("DELETE FROM day_overrides WHERE day = ?", callback_data.v)
-    text, kb = await _hours_screen()
+@router.callback_query(WhCB.filter(F.a.in_(["last", "close"])))
+async def hours_quick(cb: CallbackQuery, callback_data: WhCB, state: FSMContext):
+    d = date.fromisoformat(callback_data.v)
+    if callback_data.a == "close":
+        ws = []
+    else:
+        ws = parse_windows(await db.get("last_hours"))
+        if not ws or ws == "close":
+            await cb.answer("Немає збережених годин", show_alert=True)
+            return
+    res = await _apply(d, ws)
+    await state.clear()
+    text, kb = await hours_screen(0, prefix=f"✅ Збережено\n{res}\n\n")
     await safe_edit(cb.message, text, kb)
-    await cb.answer("Виняток видалено")
+    await cb.answer("Збережено")
+
+
+@router.callback_query(WhCB.filter(F.a == "ov"))
+async def multi_prompt(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await state.set_state(Hours.override)
+    kb = InlineKeyboardBuilder()
+    kb.row(btn("✖️ Скасувати", "x"))
+    await cb.message.answer(
+        "✍️ <b>Кілька днів одразу</b> — кожен рядок окремо:\n\n"
+        "<code>01.12 10:00-19:00</code>\n"
+        "<code>02.12-05.12 10:00-13:00 15:00-19:00</code>\n"
+        "<code>06.12 11:00 12:00 13:30</code>\n"
+        "<code>07.12 закрити</code>",
+        reply_markup=kb.as_markup(),
+    )
+    await cb.answer()
+
+
+_DAY = r"\d{1,2}[./]\d{1,2}(?:[./]\d{2,4})?"
+
+
+@router.message(Hours.override, F.text)
+async def multi_input(m: Message, state: FSMContext):
+    results, errors = [], []
+    for line in [x.strip() for x in m.text.splitlines() if x.strip()]:
+        mt = re.fullmatch(rf"({_DAY})(?:\s*-\s*({_DAY}))?\s+(.+)", line)
+        d1 = parse_day(mt[1]) if mt else None
+        d2 = (parse_day(mt[2]) if mt[2] else d1) if mt else None
+        ws = parse_windows(mt[3]) if mt else None
+        if not d1 or not d2 or d2 < d1 or (d2 - d1).days > 60 or ws is None or d1 < today():
+            errors.append(e(line))
+            continue
+        ws = [] if ws == "close" else ws
+        if ws:
+            await db.put("last_hours", windows_input(ws))
+        d = d1
+        while d <= d2:
+            results.append(await _apply(d, ws))
+            d += timedelta(days=1)
+    if not results:
+        await m.answer("Не зрозумів жодного рядка. Приклад: <code>01.12 10:00-19:00</code>")
+        return
+    await state.clear()
+    prefix = "✅ Збережено\n" + "\n".join(results)
+    if errors:
+        prefix += "\n\n❌ Не розібрав: " + "; ".join(errors)
+    text, kb = await hours_screen(0, prefix=prefix + "\n\n")
+    await m.answer(text, reply_markup=kb)
+
+
+@router.callback_query(WhCB.filter(F.a == "cp"))
+async def copy_week(cb: CallbackQuery, state: FSMContext):
+    """Копіює години поточного тижня (пн–нд) на наступний. Дні, де години вже задані, не чіпає."""
+    await state.clear()
+    monday = today() - timedelta(days=today().weekday())
+    copied, skipped = [], 0
+    for i in range(7):
+        src = monday + timedelta(days=i)
+        dst = src + timedelta(days=7)
+        ws = await day_windows(src)
+        if not ws:
+            continue
+        if await day_windows(dst):
+            skipped += 1
+            continue
+        copied.append(await _apply(dst, ws))
+    if not copied and not skipped:
+        await cb.answer("На цьому тижні немає відкритих днів — нічого копіювати", show_alert=True)
+        return
+    prefix = "📋 Скопійовано на наступний тиждень:\n" + ("\n".join(copied) if copied else "нічого")
+    if skipped:
+        prefix += f"\n<i>Пропущено днів, де години вже були задані: {skipped}</i>"
+    text, kb = await hours_screen(0, prefix=prefix + "\n\n")
+    await safe_edit(cb.message, text, kb)
+    await cb.answer()
 
 
 # ---------- послуги ----------
