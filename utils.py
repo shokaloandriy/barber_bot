@@ -259,11 +259,34 @@ async def busy_intervals(d: date, exclude_id: int | None = None) -> list[tuple[d
     return [(sdt(r["start_at"]), sdt(r["end_at"])) for r in rows if r["id"] != exclude_id]
 
 
+def _free_gaps(ws: datetime, we: datetime, busy) -> list[tuple[datetime, datetime]]:
+    """Вільні відрізки всередині вікна [ws, we) після віднімання зайнятих інтервалів."""
+    gaps, cur = [], ws
+    for bs, be in sorted(busy):
+        if be <= cur or bs >= we:
+            continue
+        if bs > cur:
+            gaps.append((cur, bs))
+        cur = max(cur, be)
+        if cur >= we:
+            break
+    if cur < we:
+        gaps.append((cur, we))
+    return gaps
+
+
 async def free_slots(d: date, duration: int, exclude_id: int | None = None, lead_min: int = 0) -> list[str]:
+    """Вільний час для послуги тривалістю duration.
+
+    Проміжок (10:00–19:00): запис іде ланцюжком без пауз — від початку кожного вільного відрізка
+    з кроком, рівним тривалості послуги. Порожній день, стрижка 45 хв → 10:00, 10:45, 11:30 …
+    Хтось записався на 10:00 → наступний вільний час 10:45. Після блоку чи запису ланцюжок
+    продовжується від його кінця.
+    Конкретні години (barber ввів «10:00 11:00 …») показуються як є, якщо вільні.
+    """
     windows = await day_windows(d)
     if not windows:
         return []
-    step = timedelta(minutes=max(5, await db.get_int("slot_step", 15)))
     busy = await busy_intervals(d, exclude_id)
     earliest = now() + timedelta(minutes=lead_min)
     dur = timedelta(minutes=duration)
@@ -275,19 +298,15 @@ async def free_slots(d: date, duration: int, exclude_id: int | None = None, lead
     for a, b in windows:
         start = datetime.combine(d, a)
         if b is None:
-            # конкретний час, який відкрив барбер — показуємо як є, якщо не зайнятий
             if free(start):
                 res.add(start)
             continue
-        end = datetime.combine(d, b)
-        cands = []
-        t = start
-        while t + dur <= end:
-            cands.append(t)
-            t += step
-        # «впритул»: одразу після кінця запису всередині проміжку (13:00–13:45 → 13:45)
-        cands += [be for _, be in busy if start <= be and be + dur <= end]
-        res.update(t for t in cands if free(t))
+        for gs, ge in _free_gaps(start, datetime.combine(d, b), busy):
+            t = gs
+            while t + dur <= ge:
+                if t >= earliest:
+                    res.add(t)
+                t += dur
     return [t.strftime("%H:%M") for t in sorted(res)]
 
 
