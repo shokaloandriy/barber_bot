@@ -278,11 +278,13 @@ def _free_gaps(ws: datetime, we: datetime, busy) -> list[tuple[datetime, datetim
 async def free_slots(d: date, duration: int, exclude_id: int | None = None, lead_min: int = 0) -> list[str]:
     """Вільний час для послуги тривалістю duration.
 
-    Проміжок (10:00–19:00): запис іде ланцюжком без пауз — від початку кожного вільного відрізка
-    з кроком, рівним тривалості послуги. Порожній день, стрижка 45 хв → 10:00, 10:45, 11:30 …
-    Хтось записався на 10:00 → наступний вільний час 10:45. Після блоку чи запису ланцюжок
-    продовжується від його кінця.
-    Конкретні години (barber ввів «10:00 11:00 …») показуються як є, якщо вільні.
+    Проміжок (10:00–19:00): у кожному вільному відрізку показуємо
+      • його початок — одразу після попереднього запису/блоку (впритул, без паузи: 10:00–10:45 → 10:45);
+      • далі рівну сітку кожні slot_step хв (типово 15): 11:00, 11:15, 11:30 …
+    Показуються лише ті варіанти, де послуга повністю вміщується до наступного запису.
+    Приклад: відкрито з 13:00, запис 16:00–16:45, стрижка 45 хв →
+      13:00, 13:15 … 15:15 (закінчиться рівно о 16:00), 16:45, 17:00 …
+    Конкретні години (барбер ввів «10:00 11:00 …») показуються як є, якщо вільні.
     """
     windows = await day_windows(d)
     if not windows:
@@ -290,6 +292,8 @@ async def free_slots(d: date, duration: int, exclude_id: int | None = None, lead
     busy = await busy_intervals(d, exclude_id)
     earliest = now() + timedelta(minutes=lead_min)
     dur = timedelta(minutes=duration)
+    step_min = max(5, await db.get_int("slot_step", 15))
+    step = timedelta(minutes=step_min)
 
     def free(t: datetime) -> bool:
         return t >= earliest and all(not (t < be and t + dur > bs) for bs, be in busy)
@@ -302,11 +306,14 @@ async def free_slots(d: date, duration: int, exclude_id: int | None = None, lead
                 res.add(start)
             continue
         for gs, ge in _free_gaps(start, datetime.combine(d, b), busy):
-            t = gs
+            cands = [gs]  # впритул до попереднього запису
+            # наступна «кругла» позначка сітки (кратна кроку від півночі): 10:40 → 10:45
+            mins = gs.hour * 60 + gs.minute
+            t = gs + timedelta(minutes=(-mins) % step_min)
             while t + dur <= ge:
-                if t >= earliest:
-                    res.add(t)
-                t += dur
+                cands.append(t)
+                t += step
+            res.update(c for c in cands if c + dur <= ge and c >= earliest)
     return [t.strftime("%H:%M") for t in sorted(res)]
 
 
